@@ -5,7 +5,8 @@ After=network.target
 [Service]
 Type=simple
 EnvironmentFile=-%h/.config/netbird-kvm-gateway/config.env
-ExecStart=/usr/bin/env bash -c 'ssh -N -D "${SOCKS_HOST:-127.0.0.1}:${SOCKS_PORT:-1080}" -p "${VM_SSH_PORT:-22}" -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new ${SSH_KEY:+-i "$SSH_KEY"} "${VM_USER:-user}@${VM_HOST:-192.168.122.215}"'
+ExecStart=/usr/bin/env bash -c 'HOST="${VM_HOST}"; if [ -z "$HOST" ]; then HOST=$(virsh -c "${LIBVIRT_URI:-qemu:///system}" domifaddr "${VM_NAME:-win11}" 2>/dev/null | awk "/ipv4/ {print \$4}" | cut -d/ -f1 | head -n1); fi; HOST="${HOST:-192.168.122.215}"; exec ssh -N -D "${SOCKS_HOST:-127.0.0.1}:${SOCKS_PORT:-1080}" -p "${VM_SSH_PORT:-22}" -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new ${SSH_KEY:+-i "$SSH_KEY"} "${VM_USER:-user}@$HOST"'
+ExecStartPost=/usr/bin/env bash -c 'for i in {1..20}; do if (echo > /dev/tcp/${SOCKS_HOST:-127.0.0.1}/${SOCKS_PORT:-1080}) >/dev/null 2>&1; then exit 0; fi; sleep 0.5; done; exit 1'
 Restart=always
 RestartSec=5
 

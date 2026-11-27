@@ -8,7 +8,17 @@ if [[ -f "$CONFIG_FILE" ]]; then
   source "$CONFIG_FILE"
 fi
 
-export VM_HOST="${VM_HOST:-192.168.122.215}"
+VM_NAME="${VM_NAME:-win11}"
+LIBVIRT_URI="${LIBVIRT_URI:-qemu:///system}"
+
+# Resolucao dinamica do IP caso nao esteja fixo
+if [[ -z "$VM_HOST" ]]; then
+  DETECTED_IP=$(virsh -c "$LIBVIRT_URI" domifaddr "$VM_NAME" 2>/dev/null | awk '/ipv4/ {print $4}' | cut -d/ -f1 | head -n1)
+  export VM_HOST="${DETECTED_IP:-192.168.122.215}"
+else
+  export VM_HOST="$VM_HOST"
+fi
+
 export VM_USER="${VM_USER:-user}"
 export VM_SSH_PORT="${VM_SSH_PORT:-22}"
 export SSH_KEY="${SSH_KEY:-}"
@@ -23,6 +33,9 @@ import os
 import subprocess
 import re
 import socket
+import json
+import time
+import ipaddress
 import concurrent.futures
 
 vm_host = os.environ.get("VM_HOST", "192.168.122.215")
@@ -34,9 +47,14 @@ socks_port = int(os.environ.get("SOCKS_PORT", "1080"))
 domain_suffix = os.environ.get("DOMAIN_SUFFIX", "")
 netbird_exe = os.environ.get("NETBIRD_EXE_PATH", r"C:\Program Files\Netbird\netbird.exe")
 
+CACHE_FILE = f"/tmp/netbird-status-{os.getuid()}.cache"
+CACHE_TTL = 45  # segundos
+
 args = sys.argv[1:]
 do_scan = False
 scan_target = None
+output_json = False
+force_refresh = False
 filter_terms = []
 
 i = 0
@@ -47,12 +65,18 @@ while i < len(args):
         if i + 1 < len(args) and not args[i+1].startswith("-"):
             scan_target = args[i+1].strip()
             i += 1
+    elif arg in ("--json", "-j"):
+        output_json = True
+    elif arg in ("--refresh", "-r"):
+        force_refresh = True
     elif arg in ("--help", "-h"):
         print("Uso:")
-        print("  netbird-ips                        # Lista todos os peers e recursos")
+        print("  netbird-ips                        # Lista todos os peers e recursos (usa cache de 45s)")
         print("  netbird-ips <termo>                # Filtra por peer, recurso ou IP")
-        print("  netbird-ips <termo> --scan         # Filtra e escaneia portas de todos os IPs encontrados")
-        print("  netbird-ips --scan <IP>            # Escaneia portas de um IP direto")
+        print("  netbird-ips <termo> --scan         # Filtra e escaneia portas dos alvos encontrados")
+        print("  netbird-ips --scan <IP|Host>       # Escaneia portas de um IP ou hostname direto")
+        print("  netbird-ips --json                 # Exporta dados dos peers e recursos em formato JSON")
+        print("  netbird-ips --refresh              # Ignora cache e forca consulta via SSH")
         sys.exit(0)
     else:
         filter_terms.append(arg.strip())
@@ -62,42 +86,66 @@ filter_term = " ".join(filter_terms).lower() if filter_terms else None
 if not filter_term and scan_target:
     filter_term = scan_target.lower()
 
-ssh_cmd = [
-    "ssh",
-    "-p", vm_ssh_port,
-    "-o", "BatchMode=yes",
-    "-o", "ConnectTimeout=5",
-    "-o", "StrictHostKeyChecking=accept-new"
-]
-if ssh_key:
-    ssh_cmd.extend(["-i", ssh_key])
+raw_output = None
 
-ssh_cmd.extend([
-    f"{vm_user}@{vm_host}",
-    f'"{netbird_exe}" status -d'
-])
+# Checa cache local se nao for refresh forcado
+if not force_refresh and os.path.exists(CACHE_FILE):
+    try:
+        mtime = os.path.getmtime(CACHE_FILE)
+        if (time.time() - mtime) < CACHE_TTL:
+            with open(CACHE_FILE, "r", encoding="utf-8") as f:
+                raw_output = f.read()
+    except Exception:
+        pass
 
-try:
-    res = subprocess.run(
-        ssh_cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True
-    )
-except Exception as e:
-    print(f"Erro ao executar SSH: {e}")
+if not raw_output:
+    ssh_cmd = [
+        "ssh",
+        "-p", vm_ssh_port,
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=5",
+        "-o", "StrictHostKeyChecking=accept-new"
+    ]
+    if ssh_key:
+        ssh_cmd.extend(["-i", ssh_key])
+
+    ssh_cmd.extend([
+        f"{vm_user}@{vm_host}",
+        f'"{netbird_exe}" status -d'
+    ])
+
+    try:
+        res = subprocess.run(
+            ssh_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True
+        )
+        if res.stdout:
+            raw_output = res.stdout
+            try:
+                with open(CACHE_FILE, "w", encoding="utf-8") as f:
+                    f.write(raw_output)
+            except Exception:
+                pass
+    except Exception as e:
+        if not output_json:
+            print(f"Erro ao executar SSH: {e}")
+        sys.exit(1)
+
+if not raw_output:
+    if output_json:
+        print(json.dumps({"error": f"Nao foi possivel obter status ({vm_user}@{vm_host})"}))
+    else:
+        print(f"Erro: Nao foi possivel obter o status do NetBird via SSH ({vm_user}@{vm_host}).")
+        print("Verifique se a VM Windows esta ativa e o NetBird instalado.")
     sys.exit(1)
 
-if not res.stdout:
-    print(f"Erro: Nao foi possivel obter o status do NetBird via SSH ({vm_user}@{vm_host}).")
-    print("Verifique se a VM Windows esta ativa e o NetBird instalado.")
-    sys.exit(1)
+blocks = raw_output.split("\n\n")
+entries = []
+all_targets_to_scan = set()
 
-blocks = res.stdout.split("\n\n")
-rows = []
-all_ips_to_scan = set()
-
-# Tenta extrair o IP local do próprio peer se presente no cabeçalho
+# Extrai o proprio IP do peer local da VM
 local_ip_m = re.search(r"NetBird IP:\s*([0-9\.]+)", blocks[0]) if blocks else None
 local_netbird_ip = local_ip_m.group(1) if local_ip_m else None
 
@@ -113,43 +161,51 @@ for b in blocks:
         peer = peer[:-len(domain_suffix)]
     
     ip = ip_m.group(1) if ip_m else "-"
-    networks = net_m.group(1) if net_m else "-"
+    networks_raw = net_m.group(1).strip() if net_m else "-"
+    network_list = [n.strip() for n in networks_raw.split(",")] if networks_raw != "-" else []
     
     if peer == "-" and local_netbird_ip and ip == local_netbird_ip:
         peer = "gateway-vm (local)"
 
-    full_line = f"{peer} {ip} {networks}".lower()
+    full_line = f"{peer} {ip} {networks_raw}".lower()
     if filter_term and filter_term not in full_line:
         continue
 
-    rows.append((peer, ip, networks))
+    item = {
+        "peer": peer,
+        "ip": ip,
+        "networks": network_list
+    }
+    entries.append(item)
     
-    # Coleta IPs de recursos individuais (/32) e o proprio NetBird IP
+    # Coleta alvos para scan (suporta /32, /24, /16 ou domínios)
     if do_scan:
         if ip and ip != "-":
-            all_ips_to_scan.add(ip)
-        if networks and networks != "-":
-            for n in networks.split(","):
-                n = n.strip()
-                if "/32" in n:
-                    clean_ip = n.replace("/32", "")
-                    all_ips_to_scan.add(clean_ip)
+            all_targets_to_scan.add(ip)
+        for net in network_list:
+            if "/" in net:
+                try:
+                    ip_net = ipaddress.ip_network(net, strict=False)
+                    if ip_net.num_addresses == 1:
+                        all_targets_to_scan.add(str(ip_net.network_address))
+                    elif ip_net.num_addresses <= 256:
+                        count = 0
+                        for host in ip_net.hosts():
+                            all_targets_to_scan.add(str(host))
+                            count += 1
+                            if count >= 30: # Limite para evitar scan massivo
+                                break
+                    else:
+                        all_targets_to_scan.add(str(ip_net.network_address + 1))
+                except ValueError:
+                    all_targets_to_scan.add(net)
+            else:
+                all_targets_to_scan.add(net)
 
-print("=" * 82)
-print(f" {'PEER / GATEWAY':<33} {'NETBIRD IP':<18} {'RECURSOS / REDES'}")
-print("-" * 82)
-for p, ip, nets in rows:
-    print(f" {p:<33} {ip:<18} {nets}")
-print("=" * 82)
-print(f" Total listado: {len(rows)} itens")
+if scan_target:
+    all_targets_to_scan.add(scan_target)
 
-if not do_scan or not all_ips_to_scan:
-    if not do_scan and len(rows) > 0:
-        print("\n Dica: use '--scan' no final para verificar as portas abertas!")
-        print(" Exemplo: netbird-ips <termo> --scan")
-    sys.exit(0)
-
-# Scanner integrado via SOCKS5
+# Scanner integrado via SOCKS5 (com suporte a IPv4 e Nomes de Dominio)
 COMMON_PORTS = [22, 80, 443, 8443, 10443, 44043, 4443, 8080, 3389]
 SERVICE_HINTS = {
     22: "SSH",
@@ -163,7 +219,7 @@ SERVICE_HINTS = {
     8080: "HTTP Alt"
 }
 
-def check_socks5(target_ip, target_port, proxy_host=socks_host, proxy_port=socks_port, timeout=1.5):
+def check_socks5(target, target_port, proxy_host=socks_host, proxy_port=socks_port, timeout=1.5):
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.settimeout(timeout)
@@ -172,9 +228,20 @@ def check_socks5(target_ip, target_port, proxy_host=socks_host, proxy_port=socks
         if s.recv(2) != b"\x05\x00":
             s.close()
             return None
-        ip_bytes = socket.inet_aton(target_ip)
+
         port_bytes = target_port.to_bytes(2, "big")
-        s.sendall(b"\x05\x01\x00\x01" + ip_bytes + port_bytes)
+        try:
+            ip_obj = ipaddress.ip_address(target)
+            if ip_obj.version == 4:
+                req = b"\x05\x01\x00\x01" + ip_obj.packed + port_bytes
+            else:
+                s.close()
+                return None
+        except ValueError:
+            domain_bytes = target.encode("utf-8")
+            req = b"\x05\x01\x00\x03" + bytes([len(domain_bytes)]) + domain_bytes + port_bytes
+
+        s.sendall(req)
         reply = s.recv(10)
         s.close()
         if len(reply) >= 4 and reply[1] == 0x00:
@@ -183,7 +250,7 @@ def check_socks5(target_ip, target_port, proxy_host=socks_host, proxy_port=socks
         pass
     return None
 
-def scan_single_ip(target):
+def scan_single_target(target):
     open_ports = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=9) as executor:
         futures = {executor.submit(check_socks5, target, port): port for port in COMMON_PORTS}
@@ -194,20 +261,51 @@ def scan_single_ip(target):
     open_ports.sort()
     return target, open_ports
 
+scan_results = {}
+if do_scan and all_targets_to_scan:
+    target_list = sorted(list(all_targets_to_scan))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+        for target, open_ports in executor.map(scan_single_target, target_list):
+            scan_results[target] = open_ports
+
+# Saída JSON se solicitado
+if output_json:
+    output_data = {
+        "gateway_vm": vm_host,
+        "socks_proxy": f"{socks_host}:{socks_port}",
+        "total_peers": len(entries),
+        "peers": entries,
+        "scan": scan_results if do_scan else None
+    }
+    print(json.dumps(output_data, indent=2))
+    sys.exit(0)
+
+# Saída Visual formatada
+print("=" * 82)
+print(f" {'PEER / GATEWAY':<33} {'NETBIRD IP':<18} {'RECURSOS / REDES'}")
+print("-" * 82)
+for item in entries:
+    nets_str = ", ".join(item["networks"]) if item["networks"] else "-"
+    print(f" {item['peer']:<33} {item['ip']:<18} {nets_str}")
+print("=" * 82)
+print(f" Total listado: {len(entries)} itens")
+
+if not do_scan or not all_targets_to_scan:
+    if not do_scan and len(entries) > 0:
+        print("\n Dica: use '--scan' para verificar portas abertas e '--json' para automacao!")
+    sys.exit(0)
+
 print("\n" + "=" * 82)
 print(f" ESCANEANDO PORTAS (SOCKS5 {socks_host}:{socks_port})...")
 print("=" * 82)
 
-target_list = sorted(list(all_ips_to_scan))
-
-with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
-    results = executor.map(scan_single_ip, target_list)
-    for target, open_ports in results:
-        if open_ports:
-            ports_str = ", ".join([f"{p} ({SERVICE_HINTS.get(p, 'tcp')})" for p in open_ports])
-            print(f" [\033[32m✓\033[0m] {target:<18} -> \033[32m{ports_str}\033[0m")
-        else:
-            print(f" [x] {target:<18} -> fechado / sem resposta")
+for target in sorted(list(scan_results.keys())):
+    open_ports = scan_results[target]
+    if open_ports:
+        ports_str = ", ".join([f"{p} ({SERVICE_HINTS.get(p, 'tcp')})" for p in open_ports])
+        print(f" [\033[32m✓\033[0m] {target:<20} -> \033[32m{ports_str}\033[0m")
+    else:
+        print(f" [x] {target:<20} -> fechado / sem resposta")
 
 print("=" * 82)
 PYEOF

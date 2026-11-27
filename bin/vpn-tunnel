@@ -9,13 +9,33 @@ if [[ -f "$CONFIG_FILE" ]]; then
 fi
 
 VM_NAME="${VM_NAME:-win11}"
-VM_HOST="${VM_HOST:-192.168.122.215}"
+CONFIGURED_HOST="${VM_HOST:-}"
 VM_USER="${VM_USER:-user}"
 VM_SSH_PORT="${VM_SSH_PORT:-22}"
 LIBVIRT_URI="${LIBVIRT_URI:-qemu:///system}"
 SOCKS_PORT="${SOCKS_PORT:-1080}"
 SOCKS_HOST="${SOCKS_HOST:-127.0.0.1}"
 
+# Funcao para resolver o IP da VM dinamicamente se nao definido explicitamente
+resolve_vm_ip() {
+  if [[ -n "$CONFIGURED_HOST" ]]; then
+    echo "$CONFIGURED_HOST"
+    return 0
+  fi
+
+  # Tenta obter via virsh domifaddr (lease DHCP/ARP da libvirt ou guest agent)
+  local ip
+  ip=$(virsh -c "$LIBVIRT_URI" domifaddr "$VM_NAME" 2>/dev/null | awk '/ipv4/ {print $4}' | cut -d/ -f1 | head -n1)
+  if [[ -n "$ip" ]]; then
+    echo "$ip"
+    return 0
+  fi
+
+  # Fallback padrao
+  echo "192.168.122.215"
+}
+
+VM_HOST=$(resolve_vm_ip)
 ACTION="${1:-status}"
 
 SSH_CMD=(ssh -p "$VM_SSH_PORT" -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=accept-new)
@@ -28,33 +48,82 @@ case "$ACTION" in
     if ! virsh -c "$LIBVIRT_URI" list --name | grep -q "^${VM_NAME}$"; then
       echo "Iniciando VM ${VM_NAME}..."
       virsh -c "$LIBVIRT_URI" start "$VM_NAME"
-      echo "Aguardando Windows e servico OpenSSH responderem em ${VM_HOST}:${VM_SSH_PORT}..."
+      echo "Aguardando atribuicao de rede na VM..."
+      
+      # Aguarda o IP ser detectado
+      for _ in {1..30}; do
+        DETECTED_IP=$(virsh -c "$LIBVIRT_URI" domifaddr "$VM_NAME" 2>/dev/null | awk '/ipv4/ {print $4}' | cut -d/ -f1 | head -n1)
+        if [[ -n "$DETECTED_IP" ]]; then
+          VM_HOST="$DETECTED_IP"
+          break
+        fi
+        sleep 1
+      done
+
+      echo "Aguardando servico OpenSSH responder em ${VM_HOST}:${VM_SSH_PORT}..."
       until "${SSH_CMD[@]}" "${VM_USER}@${VM_HOST}" "echo ok" >/dev/null 2>&1; do
         sleep 2
       done
-      echo "VM pronta e acessivel via SSH."
+      echo "VM pronta e acessivel via SSH em ${VM_HOST}."
     fi
+
     echo "Iniciando proxy SOCKS5 (${SOCKS_HOST}:${SOCKS_PORT})..."
     systemctl --user restart netbird-proxy.service
-    echo "Pronto! Proxy ativo em ${SOCKS_HOST}:${SOCKS_PORT}."
+
+    # Aguarda o proxy responder localmente
+    echo -n "Validando abertura do proxy SOCKS5"
+    ready=0
+    for _ in {1..15}; do
+      if (echo > /dev/tcp/"$SOCKS_HOST"/"$SOCKS_PORT") >/dev/null 2>&1; then
+        ready=1
+        break
+      fi
+      echo -n "."
+      sleep 0.5
+    done
+    echo ""
+
+    if [[ $ready -eq 1 ]]; then
+      echo "Pronto! Proxy ativo e respondendo em ${SOCKS_HOST}:${SOCKS_PORT}."
+    else
+      echo "Aviso: O processo subiu, mas a porta ${SOCKS_PORT} ainda nao respondeu."
+    fi
     ;;
+
   stop)
     echo "Parando tunel proxy..."
     systemctl --user stop netbird-proxy.service
     echo "Enviando comando de desligamento para a VM ${VM_NAME}..."
     virsh -c "$LIBVIRT_URI" shutdown "$VM_NAME"
+    
+    # Aguarda desligamento gracioso com timeout de 30s
+    echo -n "Aguardando desligamento gracioso"
+    for _ in {1..15}; do
+      state=$(virsh -c "$LIBVIRT_URI" domstate "$VM_NAME" 2>/dev/null || true)
+      if [[ "$state" == "shut off" ]]; then
+        echo " [OK]"
+        exit 0
+      fi
+      echo -n "."
+      sleep 2
+    done
+    echo " (VM ainda em processo de encerramento pelo ACPI)"
     ;;
+
   restart)
     echo "Reiniciando servico do tunel..."
     systemctl --user restart netbird-proxy.service
     ;;
+
   status)
     echo "=== Estado da VM (${VM_NAME}) ==="
     virsh -c "$LIBVIRT_URI" domstate "$VM_NAME" 2>&1
+    echo "IP detectado: $VM_HOST"
     echo ""
     echo "=== Status do Proxy SOCKS5 (${SOCKS_HOST}:${SOCKS_PORT}) ==="
     systemctl --user status netbird-proxy.service --no-pager
     ;;
+
   *)
     echo "Uso: vpn-tunnel {start|stop|restart|status}"
     exit 1
