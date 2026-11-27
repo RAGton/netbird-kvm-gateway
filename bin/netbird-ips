@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Utilitario para listar clientes/recursos da VPN NetBird e escanear portas abertas via SOCKS5
 
-# Carrega arquivo de configuracao se existir
 CONFIG_FILE="${NETBIRD_GATEWAY_CONFIG:-$HOME/.config/netbird-kvm-gateway/config.env}"
 if [[ -f "$CONFIG_FILE" ]]; then
   # shellcheck source=/dev/null
@@ -12,7 +11,6 @@ VM_NAME="${VM_NAME:-win11}"
 LIBVIRT_URI="${LIBVIRT_URI:-qemu:///system}"
 GIVEN_HOST="${VM_HOST:-}"
 
-# Resolucao dinamica do IP caso nao esteja fixo
 if [[ -z "$GIVEN_HOST" ]]; then
   DETECTED_IP=$(virsh -c "$LIBVIRT_URI" domifaddr "$VM_NAME" 2>/dev/null | awk '/ipv4/ {print $4}' | cut -d/ -f1 | head -n1 || true)
   export VM_HOST="${DETECTED_IP:-192.168.122.215}"
@@ -29,284 +27,391 @@ export DOMAIN_SUFFIX="${DOMAIN_SUFFIX:-}"
 export NETBIRD_EXE_PATH="${NETBIRD_EXE_PATH:-C:\\Program Files\\Netbird\\netbird.exe}"
 
 python3 - "$@" << 'PYEOF'
-import sys
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import ipaddress
+import json
 import os
-import subprocess
 import re
 import socket
-import json
+import subprocess
+import sys
 import time
-import ipaddress
-import concurrent.futures
+from dataclasses import asdict, dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-vm_host = os.environ.get("VM_HOST", "192.168.122.215")
-vm_user = os.environ.get("VM_USER", "user")
-vm_ssh_port = os.environ.get("VM_SSH_PORT", "22")
-ssh_key = os.environ.get("SSH_KEY", "")
-socks_host = os.environ.get("SOCKS_HOST", "127.0.0.1")
-socks_port = int(os.environ.get("SOCKS_PORT", "1080"))
-domain_suffix = os.environ.get("DOMAIN_SUFFIX", "")
-netbird_exe = os.environ.get("NETBIRD_EXE_PATH", r"C:\Program Files\Netbird\netbird.exe")
 
-CACHE_FILE = f"/tmp/netbird-status-{os.getuid()}.cache"
-CACHE_TTL = 45  # segundos
+# =====================================================================
+# Modelos de Dados e Configuração
+# =====================================================================
 
-args = sys.argv[1:]
-do_scan = False
-scan_target = None
-output_json = False
-force_refresh = False
-filter_terms = []
+class SocksAddressType(Enum):
+    IPV4 = 0x01
+    DOMAIN = 0x03
+    IPV6 = 0x04
 
-i = 0
-while i < len(args):
-    arg = args[i]
-    if arg in ("--scan", "-s"):
-        do_scan = True
-        if i + 1 < len(args) and not args[i+1].startswith("-"):
-            scan_target = args[i+1].strip()
-            i += 1
-    elif arg in ("--json", "-j"):
-        output_json = True
-    elif arg in ("--refresh", "-r"):
-        force_refresh = True
-    elif arg in ("--help", "-h"):
-        print("Uso:")
-        print("  netbird-ips                        # Lista todos os peers e recursos (usa cache de 45s)")
-        print("  netbird-ips <termo>                # Filtra por peer, recurso ou IP")
-        print("  netbird-ips <termo> --scan         # Filtra e escaneia portas dos alvos encontrados")
-        print("  netbird-ips --scan <IP|Host>       # Escaneia portas de um IP ou hostname direto")
-        print("  netbird-ips --json                 # Exporta dados dos peers e recursos em formato JSON")
-        print("  netbird-ips --refresh              # Ignora cache e forca consulta via SSH")
-        sys.exit(0)
-    else:
-        filter_terms.append(arg.strip())
-    i += 1
 
-filter_term = " ".join(filter_terms).lower() if filter_terms else None
-if not filter_term and scan_target:
-    filter_term = scan_target.lower()
+@dataclass(frozen=True)
+class TargetEndpoint:
+    """Representa um alvo para varredura com seu tipo de resolução."""
+    host: str
+    address_type: SocksAddressType
 
-raw_output = None
+    @classmethod
+    def from_string(cls, raw: str) -> TargetEndpoint:
+        raw = raw.strip()
+        try:
+            ip_obj = ipaddress.ip_address(raw)
+            if ip_obj.version == 4:
+                return cls(host=raw, address_type=SocksAddressType.IPV4)
+            return cls(host=raw, address_type=SocksAddressType.IPV6)
+        except ValueError:
+            return cls(host=raw, address_type=SocksAddressType.DOMAIN)
 
-# Checa cache local se nao for refresh forcado
-if not force_refresh and os.path.exists(CACHE_FILE):
-    try:
-        mtime = os.path.getmtime(CACHE_FILE)
-        if (time.time() - mtime) < CACHE_TTL:
-            with open(CACHE_FILE, "r", encoding="utf-8") as f:
-                raw_output = f.read()
-    except Exception:
-        pass
 
-if not raw_output:
-    ssh_cmd = [
-        "ssh",
-        "-p", vm_ssh_port,
-        "-o", "BatchMode=yes",
-        "-o", "ConnectTimeout=5",
-        "-o", "StrictHostKeyChecking=accept-new"
-    ]
-    if ssh_key:
-        ssh_cmd.extend(["-i", ssh_key])
+@dataclass
+class PeerEntry:
+    """Representa um peer ou gateway do NetBird."""
+    peer: str
+    ip: str
+    networks: List[str] = field(default_factory=list)
 
-    ssh_cmd.extend([
-        f"{vm_user}@{vm_host}",
-        f'"{netbird_exe}" status -d'
-    ])
+    def matches(self, term: str) -> bool:
+        if not term:
+            return True
+        term_lower = term.lower()
+        search_space = f"{self.peer} {self.ip} {' '.join(self.networks)}".lower()
+        return term_lower in search_space
 
-    try:
-        res = subprocess.run(
-            ssh_cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True
-        )
-        if res.stdout:
-            raw_output = res.stdout
-            try:
-                with open(CACHE_FILE, "w", encoding="utf-8") as f:
-                    f.write(raw_output)
-            except Exception:
-                pass
-    except Exception as e:
-        if not output_json:
-            print(f"Erro ao executar SSH: {e}")
-        sys.exit(1)
+    def extract_targets(self) -> Set[TargetEndpoint]:
+        """Extrai todos os endpoints alvos (IPs e redes) com limite seguro."""
+        targets: Set[TargetEndpoint] = set()
+        if self.ip and self.ip != "-":
+            targets.add(TargetEndpoint.from_string(self.ip))
 
-if not raw_output:
-    if output_json:
-        print(json.dumps({"error": f"Nao foi possivel obter status ({vm_user}@{vm_host})"}))
-    else:
-        print(f"Erro: Nao foi possivel obter o status do NetBird via SSH ({vm_user}@{vm_host}).")
-        print("Verifique se a VM Windows esta ativa e o NetBird instalado.")
-    sys.exit(1)
-
-blocks = raw_output.split("\n\n")
-entries = []
-all_targets_to_scan = set()
-
-# Extrai o proprio IP do peer local da VM
-local_ip_m = re.search(r"NetBird IP:\s*([0-9\.]+)", blocks[0]) if blocks else None
-local_netbird_ip = local_ip_m.group(1) if local_ip_m else None
-
-for b in blocks:
-    if "NetBird IP:" not in b:
-        continue
-    peer_m = re.search(r"^\s*([a-zA-Z0-9_\-\.]+):", b, re.MULTILINE)
-    ip_m = re.search(r"NetBird IP:\s*([0-9\.]+)", b)
-    net_m = re.search(r"Networks:\s*([^\n]+)", b)
-    
-    peer = peer_m.group(1) if peer_m else "-"
-    if domain_suffix and peer.endswith(domain_suffix):
-        peer = peer[:-len(domain_suffix)]
-    
-    ip = ip_m.group(1) if ip_m else "-"
-    networks_raw = net_m.group(1).strip() if net_m else "-"
-    network_list = [n.strip() for n in networks_raw.split(",")] if networks_raw != "-" else []
-    
-    if peer == "-" and local_netbird_ip and ip == local_netbird_ip:
-        peer = "gateway-vm (local)"
-
-    full_line = f"{peer} {ip} {networks_raw}".lower()
-    if filter_term and filter_term not in full_line:
-        continue
-
-    item = {
-        "peer": peer,
-        "ip": ip,
-        "networks": network_list
-    }
-    entries.append(item)
-    
-    # Coleta alvos para scan (suporta /32, /24, /16 ou domínios)
-    if do_scan:
-        if ip and ip != "-":
-            all_targets_to_scan.add(ip)
-        for net in network_list:
+        for net in self.networks:
             if "/" in net:
                 try:
                     ip_net = ipaddress.ip_network(net, strict=False)
                     if ip_net.num_addresses == 1:
-                        all_targets_to_scan.add(str(ip_net.network_address))
+                        targets.add(TargetEndpoint.from_string(str(ip_net.network_address)))
                     elif ip_net.num_addresses <= 256:
-                        count = 0
-                        for host in ip_net.hosts():
-                            all_targets_to_scan.add(str(host))
-                            count += 1
-                            if count >= 30: # Limite para evitar scan massivo
+                        # Varredura inteligente de subredes /24 (até 30 primeiros hosts para evitar congestionamento)
+                        for count, host in enumerate(ip_net.hosts()):
+                            targets.add(TargetEndpoint.from_string(str(host)))
+                            if count >= 30:
                                 break
                     else:
-                        all_targets_to_scan.add(str(ip_net.network_address + 1))
+                        # Para subredes maiores, adiciona provável gateway (.1)
+                        targets.add(TargetEndpoint.from_string(str(ip_net.network_address + 1)))
                 except ValueError:
-                    all_targets_to_scan.add(net)
+                    targets.add(TargetEndpoint.from_string(net))
             else:
-                all_targets_to_scan.add(net)
+                targets.add(TargetEndpoint.from_string(net))
+        return targets
 
-if scan_target:
-    all_targets_to_scan.add(scan_target)
 
-# Scanner integrado via SOCKS5 (com suporte a IPv4 e Nomes de Dominio)
-COMMON_PORTS = [22, 80, 443, 8443, 10443, 44043, 4443, 8080, 3389]
-SERVICE_HINTS = {
-    22: "SSH",
-    80: "HTTP",
-    443: "HTTPS",
-    3389: "RDP",
-    44043: "Admin Portal",
-    8443: "HTTPS Alt",
-    10443: "SSL-VPN",
-    4443: "HTTPS Sec",
-    8080: "HTTP Alt"
-}
+@dataclass(frozen=True)
+class ServiceCatalog:
+    """Mapeamento eficiente de portas para serviços conhecidos."""
+    PORTS: Tuple[int, ...] = (22, 80, 443, 8443, 10443, 44043, 4443, 8080, 3389)
+    NAMES: Dict[int, str] = field(default_factory=lambda: {
+        22: "SSH",
+        80: "HTTP",
+        443: "HTTPS",
+        3389: "RDP",
+        44043: "Admin Portal",
+        8443: "HTTPS Alt",
+        10443: "SSL-VPN",
+        4443: "HTTPS Sec",
+        8080: "HTTP Alt",
+    })
 
-def check_socks5(target, target_port, proxy_host=socks_host, proxy_port=socks_port, timeout=1.5):
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(timeout)
-        s.connect((proxy_host, proxy_port))
-        s.sendall(b"\x05\x01\x00")
-        if s.recv(2) != b"\x05\x00":
-            s.close()
-            return None
+    def get_name(self, port: int) -> str:
+        return self.NAMES.get(port, "tcp")
 
-        port_bytes = target_port.to_bytes(2, "big")
+
+# =====================================================================
+# Provedor de Dados Remotos e Cache
+# =====================================================================
+
+class NetBirdStatusProvider:
+    """Gerencia a coleta e cache da saída de status do NetBird."""
+
+    def __init__(self, ttl: int = 45):
+        self.ttl = ttl
+        self.cache_file = Path(f"/tmp/netbird-status-{os.getuid()}.cache")
+        self.vm_host = os.environ.get("VM_HOST", "192.168.122.215")
+        self.vm_user = os.environ.get("VM_USER", "user")
+        self.vm_ssh_port = os.environ.get("VM_SSH_PORT", "22")
+        self.ssh_key = os.environ.get("SSH_KEY", "")
+        self.netbird_exe = os.environ.get("NETBIRD_EXE_PATH", r"C:\Program Files\Netbird\netbird.exe")
+
+    def get_status_raw(self, force_refresh: bool = False) -> str:
+        if not force_refresh and self._is_cache_valid():
+            try:
+                return self.cache_file.read_text(encoding="utf-8")
+            except OSError:
+                pass
+
+        raw_data = self._fetch_remote()
+        if raw_data:
+            try:
+                self.cache_file.write_text(raw_data, encoding="utf-8")
+            except OSError:
+                pass
+        return raw_data
+
+    def _is_cache_valid(self) -> bool:
+        if not self.cache_file.exists():
+            return False
         try:
-            ip_obj = ipaddress.ip_address(target)
-            if ip_obj.version == 4:
-                req = b"\x05\x01\x00\x01" + ip_obj.packed + port_bytes
-            else:
-                s.close()
-                return None
-        except ValueError:
-            domain_bytes = target.encode("utf-8")
-            req = b"\x05\x01\x00\x03" + bytes([len(domain_bytes)]) + domain_bytes + port_bytes
+            mtime = self.cache_file.stat().st_mtime
+            return (time.time() - mtime) < self.ttl
+        except OSError:
+            return False
 
-        s.sendall(req)
-        reply = s.recv(10)
-        s.close()
-        if len(reply) >= 4 and reply[1] == 0x00:
-            return target_port
-    except Exception:
-        pass
-    return None
+    def _fetch_remote(self) -> str:
+        ssh_cmd = [
+            "ssh",
+            "-p", self.vm_ssh_port,
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=5",
+            "-o", "StrictHostKeyChecking=accept-new",
+        ]
+        if self.ssh_key:
+            ssh_cmd.extend(["-i", self.ssh_key])
+        ssh_cmd.extend([f"{self.vm_user}@{self.vm_host}", f'"{self.netbird_exe}" status -d'])
 
-def scan_single_target(target):
-    open_ports = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=9) as executor:
-        futures = {executor.submit(check_socks5, target, port): port for port in COMMON_PORTS}
-        for future in concurrent.futures.as_completed(futures):
-            res = future.result()
-            if res:
-                open_ports.append(res)
-    open_ports.sort()
-    return target, open_ports
+        try:
+            res = subprocess.run(ssh_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            return res.stdout or ""
+        except (subprocess.SubprocessError, OSError) as e:
+            return ""
 
-scan_results = {}
-if do_scan and all_targets_to_scan:
-    target_list = sorted(list(all_targets_to_scan))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
-        for target, open_ports in executor.map(scan_single_target, target_list):
-            scan_results[target] = open_ports
 
-# Saída JSON se solicitado
-if output_json:
-    output_data = {
-        "gateway_vm": vm_host,
-        "socks_proxy": f"{socks_host}:{socks_port}",
-        "total_peers": len(entries),
-        "peers": entries,
-        "scan": scan_results if do_scan else None
-    }
-    print(json.dumps(output_data, indent=2))
-    sys.exit(0)
+# =====================================================================
+# Parser de Resposta do NetBird
+# =====================================================================
 
-# Saída Visual formatada
-print("=" * 82)
-print(f" {'PEER / GATEWAY':<33} {'NETBIRD IP':<18} {'RECURSOS / REDES'}")
-print("-" * 82)
-for item in entries:
-    nets_str = ", ".join(item["networks"]) if item["networks"] else "-"
-    print(f" {item['peer']:<33} {item['ip']:<18} {nets_str}")
-print("=" * 82)
-print(f" Total listado: {len(entries)} itens")
+class NetBirdStatusParser:
+    """Processa a saída de texto do NetBird CLI e produz entidades estruturadas."""
 
-if not do_scan or not all_targets_to_scan:
-    if not do_scan and len(entries) > 0:
-        print("\n Dica: use '--scan' para verificar portas abertas e '--json' para automacao!")
-    sys.exit(0)
+    PEER_PATTERN = re.compile(r"^\s*([a-zA-Z0-9_\-\.]+):", re.MULTILINE)
+    IP_PATTERN = re.compile(r"NetBird IP:\s*([0-9\.]+)")
+    NETWORKS_PATTERN = re.compile(r"Networks:\s*([^\n]+)")
 
-print("\n" + "=" * 82)
-print(f" ESCANEANDO PORTAS (SOCKS5 {socks_host}:{socks_port})...")
-print("=" * 82)
+    def __init__(self, domain_suffix: str = ""):
+        self.domain_suffix = domain_suffix
 
-for target in sorted(list(scan_results.keys())):
-    open_ports = scan_results[target]
-    if open_ports:
-        ports_str = ", ".join([f"{p} ({SERVICE_HINTS.get(p, 'tcp')})" for p in open_ports])
-        print(f" [\033[32m✓\033[0m] {target:<20} -> \033[32m{ports_str}\033[0m")
-    else:
-        print(f" [x] {target:<20} -> fechado / sem resposta")
+    def parse(self, raw_text: str) -> List[PeerEntry]:
+        if not raw_text:
+            return []
 
-print("=" * 82)
+        blocks = raw_text.split("\n\n")
+        local_ip = self._extract_local_ip(blocks[0]) if blocks else None
+
+        entries: List[PeerEntry] = []
+        for block in blocks:
+            if "NetBird IP:" not in block:
+                continue
+
+            peer_match = self.PEER_PATTERN.search(block)
+            ip_match = self.IP_PATTERN.search(block)
+            net_match = self.NETWORKS_PATTERN.search(block)
+
+            peer = peer_match.group(1) if peer_match else "-"
+            if self.domain_suffix and peer.endswith(self.domain_suffix):
+                peer = peer[:-len(self.domain_suffix)]
+
+            ip = ip_match.group(1) if ip_match else "-"
+            nets_raw = net_match.group(1).strip() if net_match else "-"
+            networks = [n.strip() for n in nets_raw.split(",")] if nets_raw != "-" else []
+
+            if peer == "-" and local_ip and ip == local_ip:
+                peer = "gateway-vm (local)"
+
+            entries.append(PeerEntry(peer=peer, ip=ip, networks=networks))
+
+        return entries
+
+    def _extract_local_ip(self, header_block: str) -> Optional[str]:
+        m = self.IP_PATTERN.search(header_block)
+        return m.group(1) if m else None
+
+
+# =====================================================================
+# Scanner Concorrente via SOCKS5
+# =====================================================================
+
+class Socks5Scanner:
+    """Scanner de portas de alta performance através de túnel SOCKS5."""
+
+    def __init__(self, host: str, port: int, timeout: float = 1.5):
+        self.proxy_host = host
+        self.proxy_port = port
+        self.timeout = timeout
+        self.catalog = ServiceCatalog()
+
+    def check_port(self, target: TargetEndpoint, port: int) -> Optional[int]:
+        """Executa handshake SOCKS5 e tenta conexão na porta especificada."""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(self.timeout)
+                s.connect((self.proxy_host, self.proxy_port))
+
+                # Handshake SOCKS5 (No Authentication Required - 0x00)
+                s.sendall(b"\x05\x01\x00")
+                if s.recv(2) != b"\x05\x00":
+                    return None
+
+                port_bytes = port.to_bytes(2, "big")
+                if target.address_type == SocksAddressType.IPV4:
+                    ip_bytes = socket.inet_aton(target.host)
+                    req = b"\x05\x01\x00\x01" + ip_bytes + port_bytes
+                elif target.address_type == SocksAddressType.DOMAIN:
+                    domain_bytes = target.host.encode("utf-8")
+                    req = b"\x05\x01\x00\x03" + bytes([len(domain_bytes)]) + domain_bytes + port_bytes
+                else:
+                    return None
+
+                s.sendall(req)
+                reply = s.recv(10)
+                if len(reply) >= 4 and reply[1] == 0x00:
+                    return port
+        except (socket.error, OSError):
+            pass
+        return None
+
+    def scan_target(self, target: TargetEndpoint) -> Tuple[str, List[int]]:
+        """Verifica todas as portas padrão concorrentemente para um único alvo."""
+        open_ports: List[int] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(self.catalog.PORTS)) as executor:
+            future_to_port = {
+                executor.submit(self.check_port, target, port): port
+                for port in self.catalog.PORTS
+            }
+            for future in concurrent.futures.as_completed(future_to_port):
+                res = future.result()
+                if res is not None:
+                    open_ports.append(res)
+        open_ports.sort()
+        return target.host, open_ports
+
+    def scan_multiple(self, targets: Iterable[TargetEndpoint], max_workers: int = 8) -> Dict[str, List[int]]:
+        """Executa varredura paralela sobre múltiplos alvos."""
+        results: Dict[str, List[int]] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            for host, open_ports in executor.map(self.scan_target, sorted(targets, key=lambda t: t.host)):
+                results[host] = open_ports
+        return results
+
+
+# =====================================================================
+# Apresentação e CLI
+# =====================================================================
+
+def render_table(entries: Sequence[PeerEntry]) -> None:
+    sep = "=" * 82
+    print(sep)
+    print(f" {'PEER / GATEWAY':<33} {'NETBIRD IP':<18} {'RECURSOS / REDES'}")
+    print("-" * 82)
+    for e in entries:
+        nets = ", ".join(e.networks) if e.networks else "-"
+        print(f" {e.peer:<33} {e.ip:<18} {nets}")
+    print(sep)
+    print(f" Total listado: {len(entries)} itens")
+
+
+def render_scan_results(results: Dict[str, List[int]], catalog: ServiceCatalog, proxy_label: str) -> None:
+    print("\n" + "=" * 82)
+    print(f" ESCANEANDO PORTAS (SOCKS5 {proxy_label})...")
+    print("=" * 82)
+    for host, ports in sorted(results.items()):
+        if ports:
+            ports_desc = ", ".join(f"{p} ({catalog.get_name(p)})" for p in ports)
+            print(f" [\033[32m✓\033[0m] {host:<20} -> \033[32m{ports_desc}\033[0m")
+        else:
+            print(f" [x] {host:<20} -> fechado / sem resposta")
+    print("=" * 82)
+
+
+def parse_cli_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Listador de recursos e scanner de rede NetBird via SOCKS5.",
+        add_help=True
+    )
+    parser.add_argument("term", nargs="*", help="Filtro de busca por nome, IP ou rede.")
+    parser.add_argument("-s", "--scan", nargs="?", const="", default=None, help="Escaneia portas abertas (opcionalmente especifique um IP/host direto).")
+    parser.add_argument("-j", "--json", action="store_true", help="Exporta resultado estruturado em JSON.")
+    parser.add_argument("-r", "--refresh", action="store_true", help="Ignora cache e força consulta via SSH.")
+    return parser.parse_args()
+
+
+# =====================================================================
+# Ponto de Entrada Principal
+# =====================================================================
+
+def main() -> None:
+    args = parse_cli_args()
+
+    socks_host = os.environ.get("SOCKS_HOST", "127.0.0.1")
+    socks_port = int(os.environ.get("SOCKS_PORT", "1080"))
+    domain_suffix = os.environ.get("DOMAIN_SUFFIX", "")
+
+    provider = NetBirdStatusProvider(ttl=45)
+    parser = NetBirdStatusParser(domain_suffix=domain_suffix)
+    scanner = Socks5Scanner(host=socks_host, port=socks_port)
+
+    raw_output = provider.get_status_raw(force_refresh=args.refresh)
+    if not raw_output:
+        if args.json:
+            print(json.dumps({"error": f"Nao foi possivel obter status ({provider.vm_user}@{provider.vm_host})"}))
+        else:
+            print(f"Erro: Nao foi possivel obter o status do NetBird via SSH ({provider.vm_user}@{provider.vm_host}).")
+        sys.exit(1)
+
+    all_entries = parser.parse(raw_output)
+    filter_term = " ".join(args.term).strip()
+
+    filtered_entries = [e for e in all_entries if e.matches(filter_term)]
+
+    # Determina alvos de varredura se solicitado
+    scan_results: Optional[Dict[str, List[int]]] = None
+    if args.scan is not None:
+        targets_to_scan: Set[TargetEndpoint] = set()
+        if args.scan != "":
+            targets_to_scan.add(TargetEndpoint.from_string(args.scan))
+        else:
+            for entry in filtered_entries:
+                targets_to_scan.update(entry.extract_targets())
+
+        if targets_to_scan:
+            scan_results = scanner.scan_multiple(targets_to_scan)
+
+    if args.json:
+        payload = {
+            "gateway_vm": provider.vm_host,
+            "socks_proxy": f"{socks_host}:{socks_port}",
+            "total_peers": len(filtered_entries),
+            "peers": [asdict(e) for e in filtered_entries],
+            "scan": scan_results
+        }
+        print(json.dumps(payload, indent=2))
+        return
+
+    render_table(filtered_entries)
+
+    if scan_results:
+        render_scan_results(scan_results, scanner.catalog, f"{socks_host}:{socks_port}")
+    elif args.scan is None and filtered_entries:
+        print("\n Dica: use '--scan' para verificar portas e '--json' para automacao!")
+
+
+if __name__ == "__main__":
+    main()
 PYEOF
