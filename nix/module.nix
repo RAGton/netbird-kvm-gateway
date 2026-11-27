@@ -426,47 +426,51 @@ in {
     };
   };
 
-  config = mkIf cfg.enable {
-    environment.systemPackages = mkIf (!cfg.isHomeManager) [
-      netbirdIpsScript
-      vpnTunnelScript
-    ];
+  config = mkIf cfg.enable (mkMerge [
+    (mkIf (!cfg.isHomeManager) {
+      environment.systemPackages = [
+        netbirdIpsScript
+        vpnTunnelScript
+      ];
 
-    home.packages = mkIf (cfg.isHomeManager && (options ? home.packages)) [
-      netbirdIpsScript
-      vpnTunnelScript
-    ];
+      systemd.services."netbird-proxy-${cfg.user}" = {
+        description = "NetBird VPN SOCKS5 Tunnel via VM Windows Gateway";
+        after = [ "network.target" ];
+        wantedBy = [ "multi-user.target" ];
 
-    systemd.services."netbird-proxy-${cfg.user}" = mkIf (!cfg.isHomeManager) {
-      description = "NetBird VPN SOCKS5 Tunnel via VM Windows Gateway";
-      after = [ "network.target" ];
-      wantedBy = [ "multi-user.target" ];
-
-      serviceConfig = {
-        Type = "simple";
-        User = cfg.user;
-        ExecStart = "${sshCmd}";
-        Restart = "always";
-        RestartSec = 5;
+        serviceConfig = {
+          Type = "simple";
+          User = cfg.user;
+          ExecStart = "${sshCmd}";
+          Restart = "always";
+          RestartSec = 5;
+        };
       };
-    };
+    })
 
-    systemd.user.services."netbird-proxy" = mkIf cfg.isHomeManager {
-      Unit = {
-        Description = "NetBird VPN SOCKS5 Tunnel via VM Windows Gateway";
-        After = [ "network.target" ];
-      };
+    (mkIf cfg.isHomeManager (optionalAttrs (options ? home) {
+      home.packages = [
+        netbirdIpsScript
+        vpnTunnelScript
+      ];
 
-      Service = {
-        Type = "simple";
-        ExecStart = "${sshCmd}";
-        Restart = "always";
-        RestartSec = 5;
-      };
+      systemd.user.services."netbird-proxy" = {
+        Unit = {
+          Description = "NetBird VPN SOCKS5 Tunnel via VM Windows Gateway";
+          After = [ "network.target" ];
+        };
 
-      Install = {
-        WantedBy = [ "default.target" ];
+        Service = {
+          Type = "simple";
+          ExecStart = "${sshCmd}";
+          Restart = "always";
+          RestartSec = 5;
+        };
+
+        Install = {
+          WantedBy = [ "default.target" ];
+        };
       };
-    };
-  };
+    }))
+  ]);
 }
