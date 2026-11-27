@@ -131,6 +131,30 @@ Configure o proxy SOCKS5 manual para direcionar requisições ao túnel:
 
 Em navegadores como Zen Browser, Firefox ou Chromium (via extensões como FoxyProxy ou SwitchyOmega), você pode configurar regras automáticas para encaminhar apenas os domínios ou IPs pertencentes à VPN.
 
+## Suporte Declarativo (NixOS / Home Manager)
+
+O projeto inclui um módulo Nix completo em `nix/module.nix`.
+
+No seu `configuration.nix` ou `home.nix`:
+
+```nix
+imports = [
+  /caminho/para/netbird-kvm-gateway/nix/module.nix
+];
+
+services.netbird-kvm-gateway = {
+  enable = true;
+  user = "seu_usuario";
+  vmName = "win11";
+  vmHost = "192.168.122.215";
+  vmUser = "usuario_windows";
+  sshKey = "/home/seu_usuario/.ssh/id_ed25519";
+  socksPort = 1080;
+};
+```
+
+Isto irá empacotar os scripts `vpn-tunnel` e `netbird-ips` diretamente com suas dependências declaradas e configurar o serviço systemd automaticamente.
+
 ## Licença
 
 MIT
