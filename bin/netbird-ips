@@ -10,13 +10,14 @@ fi
 
 VM_NAME="${VM_NAME:-win11}"
 LIBVIRT_URI="${LIBVIRT_URI:-qemu:///system}"
+GIVEN_HOST="${VM_HOST:-}"
 
 # Resolucao dinamica do IP caso nao esteja fixo
-if [[ -z "$VM_HOST" ]]; then
-  DETECTED_IP=$(virsh -c "$LIBVIRT_URI" domifaddr "$VM_NAME" 2>/dev/null | awk '/ipv4/ {print $4}' | cut -d/ -f1 | head -n1)
+if [[ -z "$GIVEN_HOST" ]]; then
+  DETECTED_IP=$(virsh -c "$LIBVIRT_URI" domifaddr "$VM_NAME" 2>/dev/null | awk '/ipv4/ {print $4}' | cut -d/ -f1 | head -n1 || true)
   export VM_HOST="${DETECTED_IP:-192.168.122.215}"
 else
-  export VM_HOST="$VM_HOST"
+  export VM_HOST="$GIVEN_HOST"
 fi
 
 export VM_USER="${VM_USER:-user}"

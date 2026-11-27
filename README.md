@@ -131,11 +131,55 @@ Configure o proxy SOCKS5 manual para direcionar requisições ao túnel:
 
 Em navegadores como Zen Browser, Firefox ou Chromium (via extensões como FoxyProxy ou SwitchyOmega), você pode configurar regras automáticas para encaminhar apenas os domínios ou IPs pertencentes à VPN.
 
-## Suporte Declarativo (NixOS / Home Manager)
+## Uso no NixOS / Flakes
 
-O projeto inclui um módulo Nix completo em `nix/module.nix`.
+O repositório é um **Flake Nix completo**, contendo os pacotes, apps, devShell e módulos prontos para o NixOS e Home Manager.
 
-No seu `configuration.nix` ou `home.nix`:
+### 1. Testar ou rodar diretamente via Flake
+
+```bash
+# Executa o scanner diretamente via nix run (sem instalar nada)
+nix run github:RAGton/netbird-kvm-gateway#netbird-ips -- --help
+
+# Ou localmente dentro do repositório
+nix run .#vpn-tunnel -- status
+```
+
+### 2. Integrar no seu `flake.nix` do sistema
+
+Adicione o repositório como input:
+
+```nix
+{
+  inputs = {
+    nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
+    netbird-kvm-gateway.url = "github:RAGton/netbird-kvm-gateway";
+  };
+
+  outputs = { self, nixpkgs, netbird-kvm-gateway, ... }: {
+    nixosConfigurations.seu-host = nixpkgs.lib.nixosSystem {
+      modules = [
+        netbird-kvm-gateway.nixosModules.default
+        {
+          services.netbird-kvm-gateway = {
+            enable = true;
+            user = "seu_usuario";
+            vmName = "win11";
+            vmUser = "usuario_windows";
+            sshKey = "/home/seu_usuario/.ssh/id_ed25519";
+            # Se omitir vmHost, ele descobre o IP via libvirt virsh domifaddr automaticamente
+            socksPort = 1080;
+          };
+        }
+      ];
+    };
+  };
+}
+```
+
+### 3. Uso tradicional (sem Flakes)
+
+No seu `/etc/nixos/configuration.nix`:
 
 ```nix
 imports = [
@@ -144,16 +188,13 @@ imports = [
 
 services.netbird-kvm-gateway = {
   enable = true;
-  user = "seu_usuario";
+  user = "ragton";
   vmName = "win11";
-  vmHost = "192.168.122.215";
-  vmUser = "usuario_windows";
-  sshKey = "/home/seu_usuario/.ssh/id_ed25519";
+  vmUser = "aguia";
+  sshKey = "/home/ragton/.ssh/id_ed25519";
   socksPort = 1080;
 };
 ```
-
-Isto irá empacotar os scripts `vpn-tunnel` e `netbird-ips` diretamente com suas dependências declaradas e configurar o serviço systemd automaticamente.
 
 ## Licença
 
