@@ -1,0 +1,20 @@
+# Configuração local e chaves
+config.env
+*.env
+!config.env.example
+*.key
+*.pem
+id_*
+known_hosts
+
+# Logs e arquivos temporários
+*.log
+*.tmp
+*.swp
+*.bak
+__pycache__/
+*.pyc
+
+# Pacotes e builds
+.venv/
+env/

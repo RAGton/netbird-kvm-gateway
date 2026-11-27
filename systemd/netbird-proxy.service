@@ -1,0 +1,13 @@
+[Unit]
+Description=NetBird VPN SOCKS5 Tunnel via Windows VM Gateway
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/netbird-kvm-gateway/config.env
+ExecStart=/usr/bin/env bash -c 'ssh -N -D "${SOCKS_HOST:-127.0.0.1}:${SOCKS_PORT:-1080}" -p "${VM_SSH_PORT:-22}" -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new ${SSH_KEY:+-i "$SSH_KEY"} "${VM_USER:-user}@${VM_HOST:-192.168.122.215}"'
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

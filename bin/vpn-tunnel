@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Utilitario para gerenciar o ciclo de vida da VM Windows e do tunel SOCKS5
+
+# Carrega arquivo de configuracao se existir
+CONFIG_FILE="${NETBIRD_GATEWAY_CONFIG:-$HOME/.config/netbird-kvm-gateway/config.env}"
+if [[ -f "$CONFIG_FILE" ]]; then
+  # shellcheck source=/dev/null
+  source "$CONFIG_FILE"
+fi
+
+VM_NAME="${VM_NAME:-win11}"
+VM_HOST="${VM_HOST:-192.168.122.215}"
+VM_USER="${VM_USER:-user}"
+VM_SSH_PORT="${VM_SSH_PORT:-22}"
+LIBVIRT_URI="${LIBVIRT_URI:-qemu:///system}"
+SOCKS_PORT="${SOCKS_PORT:-1080}"
+SOCKS_HOST="${SOCKS_HOST:-127.0.0.1}"
+
+ACTION="${1:-status}"
+
+SSH_CMD=(ssh -p "$VM_SSH_PORT" -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=accept-new)
+if [[ -n "$SSH_KEY" ]]; then
+  SSH_CMD+=(-i "$SSH_KEY")
+fi
+
+case "$ACTION" in
+  start)
+    if ! virsh -c "$LIBVIRT_URI" list --name | grep -q "^${VM_NAME}$"; then
+      echo "Iniciando VM ${VM_NAME}..."
+      virsh -c "$LIBVIRT_URI" start "$VM_NAME"
+      echo "Aguardando Windows e servico OpenSSH responderem em ${VM_HOST}:${VM_SSH_PORT}..."
+      until "${SSH_CMD[@]}" "${VM_USER}@${VM_HOST}" "echo ok" >/dev/null 2>&1; do
+        sleep 2
+      done
+      echo "VM pronta e acessivel via SSH."
+    fi
+    echo "Iniciando proxy SOCKS5 (${SOCKS_HOST}:${SOCKS_PORT})..."
+    systemctl --user restart netbird-proxy.service
+    echo "Pronto! Proxy ativo em ${SOCKS_HOST}:${SOCKS_PORT}."
+    ;;
+  stop)
+    echo "Parando tunel proxy..."
+    systemctl --user stop netbird-proxy.service
+    echo "Enviando comando de desligamento para a VM ${VM_NAME}..."
+    virsh -c "$LIBVIRT_URI" shutdown "$VM_NAME"
+    ;;
+  restart)
+    echo "Reiniciando servico do tunel..."
+    systemctl --user restart netbird-proxy.service
+    ;;
+  status)
+    echo "=== Estado da VM (${VM_NAME}) ==="
+    virsh -c "$LIBVIRT_URI" domstate "$VM_NAME" 2>&1
+    echo ""
+    echo "=== Status do Proxy SOCKS5 (${SOCKS_HOST}:${SOCKS_PORT}) ==="
+    systemctl --user status netbird-proxy.service --no-pager
+    ;;
+  *)
+    echo "Uso: vpn-tunnel {start|stop|restart|status}"
+    exit 1
+    ;;
+esac
